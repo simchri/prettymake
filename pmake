@@ -371,9 +371,20 @@ def run(make, args, env, view):
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", size.lines, size.columns, 0, 0))
     process = subprocess.Popen([make, *args, "--debug=b,j"], env=env, stdout=slave, stderr=slave)
     os.close(slave)
-    # Ctrl-C reaches make through the foreground process group; stay alive to report it.
-    signal.signal(signal.SIGINT, lambda *_: None)
-    signal.signal(signal.SIGTERM, lambda *_: process.terminate())
+    process_group = os.getpgid(process.pid)
+    forwarded = set()
+
+    def forward(signum, _frame):
+        if signum in forwarded:
+            return
+        forwarded.add(signum)
+        try:
+            os.killpg(process_group, signum)
+        except ProcessLookupError:
+            pass
+
+    signal.signal(signal.SIGINT, forward)
+    signal.signal(signal.SIGTERM, forward)
 
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     last_draw = 0.0

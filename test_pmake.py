@@ -1,8 +1,11 @@
 import os
 import pty
 import runpy
+import select
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -99,6 +102,36 @@ class PmakeTest(unittest.TestCase):
         self.assertNotIn("hidden-a", out)
         self.assertNotIn("hidden-b", out)
         self.assertNotIn("── output", out)
+
+    def test_ctrl_c_is_forwarded_to_make(self):
+        with tempfile.TemporaryDirectory() as directory:
+            interrupted = Path(directory, "interrupted")
+            Path(directory, "Makefile").write_text(
+                "all:\n"
+                f"\t@trap 'touch {interrupted}; exit 130' INT; echo ready; "
+                "while :; do sleep 1; done\n")
+            master, slave = pty.openpty()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MAKE")}
+            env.update(TERM="xterm", XDG_STATE_HOME=directory)
+            process = subprocess.Popen(
+                [PMAKE], cwd=directory, env=env, stdout=slave, stderr=slave,
+                start_new_session=True)
+            os.close(slave)
+            output = b""
+            try:
+                deadline = time.monotonic() + 3
+                while b"ready" not in output and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        output += os.read(master, 4096)
+                self.assertIn(b"ready", output, output)
+                process.send_signal(signal.SIGINT)
+                process.wait(timeout=3)
+                self.assertTrue(interrupted.exists(), output)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=3)
+                os.close(master)
 
     def test_failure_keeps_status_and_error(self):
         status, out = pmake("all: ok bad\nok:\n\t@true\nbad:\n\t@echo boom; exit 1\n")
