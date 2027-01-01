@@ -4,10 +4,9 @@ Compact terminal output for GNU make.
 
 ![pmake running a build, shown at 2x speed](docs/demo.gif)
 
-- Top: finished targets, one per line (`✔` / `✘` with duration), kept in scrollback.
+- Top: finished targets, kept in scrollback.
 - Middle: output of the currently running target (serial builds only).
-- Bottom: running (`⚙️`) and pending targets. Parallel builds show each running target
-  without live recipe output.
+- Bottom: pending targets.
 
 ## Install
 
