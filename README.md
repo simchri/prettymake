@@ -2,6 +2,8 @@
 
 GNU make with a semi-TUI view. Takes the same arguments as `make`.
 
+![pmake running a build, shown at 2x speed](docs/demo.gif)
+
 - Top: finished targets, one per line (`✔` / `✘` with duration), kept in scrollback.
 - Middle: the last 10 lines of output.
 - Bottom: running (`▶`) and pending targets.
