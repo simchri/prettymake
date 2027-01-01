@@ -5,8 +5,9 @@ Compact terminal output for GNU make.
 ![pmake running a build, shown at 2x speed](docs/demo.gif)
 
 - Top: finished targets, one per line (`✔` / `✘` with duration), kept in scrollback.
-- Middle: Output of currently running target
-- Bottom: running (`▶`) and pending targets.
+- Middle: output of the currently running target (serial builds only).
+- Bottom: running (`⚙️`) and pending targets. Parallel builds show each running target
+  without live recipe output.
 
 ## Install
 
@@ -56,7 +57,7 @@ shown at the top of the output. The last 5 runs are kept.
 - `<target>.log`: one per target, serial builds only (`/` in names becomes `%2F`).
   Same-named targets from sub-makes share a file.
 - Parallel builds (`-j`) write only `_output.log`, as their output cannot be reliably
-  attributed to targets.
+  attributed to targets. Recipe output is not shown in the live terminal view.
 - Runs that fall back to plain `make` (see above) are not logged.
 
 ## Test

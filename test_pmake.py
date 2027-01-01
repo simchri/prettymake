@@ -38,10 +38,26 @@ class PmakeTest(unittest.TestCase):
                 self.assertEqual(status, 0, out)
                 for name in ("a", "b", "c", "all"):
                     self.assertEqual(out.count(f"✔\x1b[0m {name} "), 1, out)
-                self.assertIn("nonewline", out)
+                if jobs == "-j1":
+                    self.assertIn("nonewline", out)
+                else:
+                    self.assertNotIn("nonewline", out)
                 self.assertIn("4 targets", out)
                 for noise in ("Must remake", "child", "job token"):
                     self.assertNotIn(noise, out)
+
+    def test_parallel_build_shows_each_running_target_without_live_output(self):
+        makefile = ("all: a b\n"
+                    "a b:\n\t@echo hidden-$@\n\t@sleep .5\n")
+
+        status, out = pmake(makefile, "-j2")
+
+        self.assertEqual(status, 0, out)
+        self.assertIn("⚙️ a", out)
+        self.assertIn("⚙️ b", out)
+        self.assertNotIn("hidden-a", out)
+        self.assertNotIn("hidden-b", out)
+        self.assertNotIn("── output", out)
 
     def test_failure_keeps_status_and_error(self):
         status, out = pmake("all: ok bad\nok:\n\t@true\nbad:\n\t@echo boom; exit 1\n")

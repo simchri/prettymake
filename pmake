@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pmake: GNU make with a semi-TUI view of done targets, live output and pending targets."""
+"""pmake: GNU make with a semi-TUI view of target progress and output."""
 
 import codecs
 import collections
@@ -185,22 +185,24 @@ class View:
         def rule(title):
             return f"{DIM}── {title} {'─' * max(0, width - len(title) - 4)}{RESET}"
 
-        window = max(1, min(OUTPUT_LINES, height - 6))
-        output = list(self.output)
-        if self.partial:
-            output.append(parse(clean(self.partial))[0] or "")
-        output = output[-window:]
-        lines = [rule("output")] + output + [""] * (window - len(output))
-
         active = dict.fromkeys(self.jobs.values())
+        lines = []
+        if not self.shared:
+            window = max(1, min(OUTPUT_LINES, height - 6))
+            output = list(self.output)
+            if self.partial:
+                output.append(parse(clean(self.partial))[0] or "")
+            output = output[-window:]
+            lines = [rule("output")] + output + [""] * (window - len(output))
+
         waiting = [n for n in self.order if self.pending[n] > 0 and n not in active]
         total = self.done + self.failed + sum((+self.pending).values())
         elapsed = time.monotonic() - self.started
         lines.append(rule(f"{self.done}/{total} done · {elapsed:.0f}s"))
-        room = max(0, height - len(lines) - 1)
-        if active and room:
-            lines.append(f"{YELLOW}▶ {'  '.join(active)}{RESET}")
-            room -= 1
+        room = max(0, height - len(lines))
+        active_lines = min(len(active), room)
+        lines += [f"{YELLOW}⚙️ {name}{RESET}" for name in list(active)[:active_lines]]
+        room -= active_lines
         lines += compact(waiting, width, min(PENDING_LINES, room)) if room else []
         return [clip(line, width) for line in lines]
 
