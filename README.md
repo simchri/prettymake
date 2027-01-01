@@ -8,48 +8,27 @@ GNU make with a semi-TUI view. Takes the same arguments as `make`.
 
 ## Install
 
-Requirements: Linux, Python 3.8+ and GNU make (tested with 4.3). No other dependencies.
+Requirements: Linux, Python 3.8+, GNU make (tested with 4.3), git and curl.
 
-1. Clone the repository somewhere permanent:
-
-   ```sh
-   git clone https://github.com/simchri/prettymake.git ~/.local/share/prettymake
-   ```
-
-2. Link `pmake` into a directory on your `PATH`:
-
-   ```sh
-   mkdir -p ~/.local/bin
-   ln -s ~/.local/share/prettymake/pmake ~/.local/bin/pmake
-   ```
-
-3. Check that it is found:
-
-   ```sh
-   command -v pmake
-   ```
-
-   If this prints nothing, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc`
-   (or `~/.zshrc`) and open a new terminal.
-
-Then run `pmake` wherever you would run `make`.
-
-To update:
+These commands run a script from this repository, so use them only if you trust the authors
+(or read [install.sh](install.sh) first).
 
 ```sh
-git -C ~/.local/share/prettymake pull
+curl -fsSL https://raw.githubusercontent.com/simchri/prettymake/master/install.sh | sh
 ```
+
+This clones to `~/.local/share/prettymake` and links `~/.local/bin/pmake`.
+Run it again to update. Then use `pmake` wherever you would run `make`.
 
 ## Uninstall
 
 ```sh
-rm ~/.local/bin/pmake
-rm -rf ~/.local/share/prettymake                  # the clone
-rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/pmake"   # logs
+curl -fsSL https://raw.githubusercontent.com/simchri/prettymake/master/uninstall.sh | sh
 ```
 
-If you cloned or linked elsewhere, remove those paths instead. Remove the `PATH` line
-only if nothing else uses `~/.local/bin`.
+This removes the link, the clone and pmake's logs.
+
+Prefer to do it by hand? See [manual installation](INSTALL.md).
 
 ## Notes
 

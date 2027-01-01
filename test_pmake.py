@@ -86,5 +86,31 @@ class PmakeTest(unittest.TestCase):
             self.assertEqual(lastlog(), "+1\nfine\n")
 
 
+class InstallScriptTest(unittest.TestCase):
+    def test_install_update_uninstall_and_foreign_pmake_is_kept(self):
+        root = PMAKE.parent
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home, PRETTYMAKE_REPO=str(root), XDG_STATE_HOME="")
+            link = Path(home, ".local/bin/pmake")
+            clone = Path(home, ".local/share/prettymake")
+
+            def script(name):
+                # Piped into sh, as the README does it.
+                return subprocess.run(
+                    ["sh"], input=(root / name).read_text(), env=env, text=True, capture_output=True)
+
+            for _ in range(2):  # the second run updates
+                result = script("install.sh")
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.readlink(link), str(clone / "pmake"))
+            self.assertEqual(script("uninstall.sh").returncode, 0)
+            self.assertFalse(link.is_symlink() or clone.exists())
+
+            link.write_text("someone else's")
+            self.assertNotEqual(script("install.sh").returncode, 0)
+            script("uninstall.sh")
+            self.assertEqual(link.read_text(), "someone else's")
+
+
 if __name__ == "__main__":
     unittest.main()
