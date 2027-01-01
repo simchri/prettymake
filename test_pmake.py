@@ -53,6 +53,22 @@ class PmakeTest(unittest.TestCase):
         self.assertEqual((view.done, view.failed), (2, 0))
         self.assertEqual(view.jobs, {})
 
+    def test_planning_does_not_run_recursive_make(self):
+        pmake_module = runpy.run_path(PMAKE)
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory, "nested-ran")
+            Path(directory, "Makefile").write_text(
+                "all:\n\t@$(MAKE) nested\n"
+                f"nested:\n\t+@touch {marker}\n")
+            env = dict(os.environ, LANGUAGE="en")
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(directory)
+                pmake_module["plan"]("make", ["-j2", "all"], env)
+            finally:
+                os.chdir(old_cwd)
+            self.assertFalse(marker.exists())
+
     def test_tracks_targets_including_recursive_and_unterminated_output(self):
         # c shares its name with a sub-make target to check nested same-named targets.
         makefile = ("all: a b\na:\n\t@printf nonewline\n\t@sleep .3\nb:\n\t+@$(MAKE) c\n"

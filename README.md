@@ -37,7 +37,9 @@ Prefer to do it by hand? See [manual installation](INSTALL.md).
 
 - Plain `make` is used when output is not a terminal, and with `-n -p -q -v -h -d --debug --trace`.
 - The pending list comes from a dry run (`make -n`) first. As with any `make -n`,
-  recipe lines starting with `+` or using `$(MAKE)` still execute, and `$(shell …)` is evaluated twice.
+  recipe lines starting with `+` still execute. `$(MAKE)` calls are neutralized during
+  planning, and nested targets are discovered as the real build starts them. `$(shell …)`
+  is evaluated twice.
 - Targets are detected through `--debug=b,j`, which sub-makes inherit. A recipe that captures
   the output of `make` (`x=$$($(MAKE) print-x)`) will also capture debug messages.
 - On failure, or if warnings appeared, the path of the full log is repeated at the end.

@@ -129,7 +129,10 @@ class View:
         self.shared = shared  # parallel output cannot be attributed to targets
         self.stack = []  # started targets, innermost last
         self.pending = collections.Counter(planned)
+        self.planned = self.pending.copy()
+        self.seen = collections.Counter()
         self.order = list(dict.fromkeys(planned))
+        self.known = set(self.order)
         self.running = {}  # name -> start times
         self.jobs = {}  # GNU make child PID -> name; PIDs are process-global
         self.reaping = {}  # PID -> name, until make confirms final target completion
@@ -179,6 +182,12 @@ class View:
         elif name is not None and name == reaped:
             return
         if event == "start":
+            self.seen[name] += 1
+            if name not in self.known:
+                self.order.append(name)
+                self.known.add(name)
+            if self.seen[name] > self.planned[name]:
+                self.pending[name] += 1
             self.running.setdefault(name, []).append(time.monotonic())
             self.stack.append(name)
         elif event and self.running.get(name):
@@ -349,7 +358,7 @@ class Logs:
 def plan(make, args, env):
     """Dry run to list the targets that will be remade."""
     result = subprocess.run(
-        [make, *args, "-n", "--debug=b"], env=env, stdin=subprocess.DEVNULL,
+        [make, *args, "-n", "--debug=b", "MAKE=:"], env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
     )
     events = (parse(line) for line in result.stdout.splitlines())
