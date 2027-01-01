@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""pmake: GNU make with a semi-TUI view of done targets, live output and pending targets."""
+
+import codecs
+import collections
+import fcntl
+import os
+import pty
+import re
+import select
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import unicodedata
+
+OUTPUT_LINES = 10
+PENDING_LINES = 5
+KEPT_RUNS = 5
+
+# Messages added by --debug=b,j. Searched at end of line, since they can follow
+# recipe output that lacks a trailing newline. With -j, make 4.3 omits
+# "Successfully remade", so completion is also taken from the job messages.
+DEBUG_RE = re.compile(
+    r" *(?:"
+    r"(?P<start>Must remake target '(?P<s>.*)'\.)|"
+    r"(?P<done>Successfully remade target file '(?P<d>.*)'\.)|"
+    r"(?P<fail>Failed to remake target file '(?P<f>.*)'\.)|"
+    r"(?P<put>Putting child (?P<pc>0x\w+) \((?P<p>.*)\) PID \d+ (?:\(remote\) )?on the chain\.)|"
+    r"(?P<reaped>Removing child (?P<r>0x\w+) PID \d+ (?:\(remote\) )?from chain\.)|"
+    r"(?:Live child|Reaping (?:winning|losing) child) 0x\w+ .*PID \d+ *(?:\(remote\))?|"
+    r"(?P<token>Need a job token; .*)|"
+    r"(?:Obtained token for child|Released token for child|Got a SIGCHLD;) .*|"
+    r"Reading makefiles\.\.\.|Updating makefiles\.\.\.\.|Updating goal targets\.\.\.\.|"
+    r"File '.*' does not exist\.|"
+    r"Prerequisite '.*' is (?:newer|older) than target '.*'\.|"
+    r"Prerequisite '.*' of target '.*' does not exist\.|"
+    r"No need to remake target '.*'(?:; using VPATH name '.*')?\.|"
+    r"Giving up on target file '.*'\.|"
+    r"GNU Make \d[\d.]*|Built for \S+|"
+    r"Copyright \(C\) [\d-]+ Free Software Foundation, Inc\.|"
+    r"License GPLv3\+: GNU GPL version 3 or later <.*>|"
+    r"This is free software: you are free to change and redistribute it\.|"
+    r"There is NO WARRANTY, to the extent permitted by law\."
+    r")$"
+)
+ERROR_RE = re.compile(r"make(?:\[\d+\])?: \*\*\* \[(?:.*:\d+: )?(?P<t>.*)\] (?!.*\(ignored\))")
+ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])"
+)
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]")
+
+GREEN, RED, YELLOW, DIM, RESET = "\x1b[32m", "\x1b[31m", "\x1b[33m", "\x1b[2m", "\x1b[0m"
+
+
+def parse(line):
+    """Split a line of make output into (recipe text or None, event or None, target)."""
+    match = DEBUG_RE.search(line)
+    if not match:
+        error = ERROR_RE.match(line)
+        return (line, "fail", error["t"]) if error else (line, None, None)
+    text = line[: match.start()] or None
+    if match["put"]:
+        return text, "put", (match["pc"], match["p"])
+    if match["token"]:
+        return text, "token", None
+    for event, group in (("start", "s"), ("done", "d"), ("fail", "f"), ("reaped", "r")):
+        if match[event]:
+            return text, event, match[group]
+    return text, None, None
+
+
+def clean(line):
+    """Make a line safe to redraw: keep colours, drop cursor movement."""
+    line = line.rstrip("\r").rsplit("\r", 1)[-1]
+    line = ESCAPE_RE.sub(lambda m: m[0] if m[0][1] == "[" and m[0][-1] == "m" else "", line)
+    return CONTROL_RE.sub("", line).expandtabs()
+
+
+def clip(line, width):
+    """Truncate to a number of terminal columns, ignoring colour codes."""
+    out, used, pos = [], 0, 0
+    while pos < len(line):
+        escape = ESCAPE_RE.match(line, pos)
+        if escape:
+            out.append(escape[0])
+            pos = escape.end()
+            continue
+        char = line[pos]
+        used += 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in "WF" else 1
+        if used > width:
+            break
+        out.append(char)
+        pos += 1
+    return "".join(out) + RESET
+
+
+def compact(names, width, max_lines):
+    """Wrap names into at most max_lines lines, summarising the overflow."""
+    lines, line = [], ""
+    for i, name in enumerate(names):
+        candidate = f"{line}  {name}" if line else name
+        if line and len(candidate) > width:
+            lines.append(line)
+            line = name
+            if len(lines) == max_lines:
+                more = f"  … +{len(names) - i} more"
+                lines[-1] = lines[-1][: max(0, width - len(more))] + more
+                return lines
+        else:
+            line = candidate
+    return lines + [line] if line else lines
+
+
+class View:
+    def __init__(self, planned, logs, shared):
+        self.logs = logs
+        self.shared = shared  # parallel output cannot be attributed to targets
+        self.stack = []  # started targets, innermost last
+        self.pending = collections.Counter(planned)
+        self.order = list(dict.fromkeys(planned))
+        self.running = {}  # name -> start times
+        self.jobs = {}  # make's child id -> name
+        self.reaped = None
+        self.output = collections.deque(maxlen=OUTPUT_LINES)
+        self.partial = ""
+        self.finished = []  # lines not yet written to scrollback
+        self.done = self.failed = 0
+        self.warnings = False
+        self.drawn = 0
+        self.started = time.monotonic()
+
+    def feed(self, line):
+        raw = parse(line.rstrip("\r"))[0]  # logs keep the output as emitted
+        text, event, name = parse(clean(line))
+        if raw is not None:
+            self.logs.write(raw + "\n")
+            if not self.shared and self.stack:
+                self.logs.write(raw + "\n", self.stack[-1])
+        if event == "token":  # only a parallel make hands out job tokens
+            self.shared = True
+            return
+        if text is not None:
+            self.output.append(text)
+            self.warnings |= "warning" in text.lower()
+        if event == "put":
+            child, target = name
+            self.jobs[child] = target
+            if self.running.get(target):  # time from launch, not from waiting for a job slot
+                self.running[target][-1] = time.monotonic()
+            return
+        # A serial make reports a reaped job's target again right afterwards.
+        reaped, self.reaped = self.reaped, None
+        if event == "reaped":
+            event, name = "done", self.jobs.pop(name, None)
+            self.reaped = name
+        elif name is not None and name == reaped:
+            return
+        if event == "start":
+            self.running.setdefault(name, []).append(time.monotonic())
+            self.stack.append(name)
+        elif event and self.running.get(name):
+            seconds = time.monotonic() - self.running[name].pop()
+            if not self.running[name]:
+                del self.running[name]
+            del self.stack[len(self.stack) - 1 - self.stack[::-1].index(name)]
+            if not self.shared:  # silent targets get an (empty) file too
+                self.logs.write("", name)
+            self.pending[name] -= 1
+            if event == "done":
+                self.done += 1
+                mark = f"{GREEN}✔{RESET}"
+            else:
+                self.failed += 1
+                mark = f"{RED}✘{RESET}"
+                if not self.shared:
+                    self.logs.mark_failed(name)
+            self.finished.append(f"{mark} {name} {DIM}{seconds:.1f}s{RESET}")
+
+    def live_region(self, width, height):
+        def rule(title):
+            return f"{DIM}── {title} {'─' * max(0, width - len(title) - 4)}{RESET}"
+
+        window = max(1, min(OUTPUT_LINES, height - 6))
+        output = list(self.output)
+        if self.partial:
+            output.append(parse(clean(self.partial))[0] or "")
+        output = output[-window:]
+        lines = [rule("output")] + output + [""] * (window - len(output))
+
+        active = dict.fromkeys(self.jobs.values())
+        waiting = [n for n in self.order if self.pending[n] > 0 and n not in active]
+        total = self.done + self.failed + sum((+self.pending).values())
+        elapsed = time.monotonic() - self.started
+        lines.append(rule(f"{self.done}/{total} done · {elapsed:.0f}s"))
+        room = max(0, height - len(lines) - 1)
+        if active and room:
+            lines.append(f"{YELLOW}▶ {'  '.join(active)}{RESET}")
+            room -= 1
+        lines += compact(waiting, width, min(PENDING_LINES, room)) if room else []
+        return [clip(line, width) for line in lines]
+
+    def draw(self, final=False):
+        size = shutil.get_terminal_size()
+        out = [f"\x1b[{self.drawn}F" if self.drawn else "\r", "\x1b[J"]
+        out += [clip(line, size.columns - 1) + "\n" for line in self.finished]
+        self.finished.clear()
+        live = [] if final else self.live_region(size.columns - 1, size.lines)
+        out += [line + "\n" for line in live]
+        self.drawn = len(live)
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+
+
+def passthrough(args):
+    """True if the arguments ask for something a live view would only obscure."""
+    long_options = ("--just-print", "--dry-run", "--recon", "--print-data-base",
+                    "--question", "--version", "--help", "--debug", "--trace")
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            if arg.split("=")[0] in long_options:
+                return True
+        elif arg.startswith("-"):
+            for letter in arg[1:]:
+                if letter in "npqvhd":
+                    return True
+                if letter in "CfIoWEjlO":  # rest of the word is the option's value
+                    break
+    return False
+
+
+def parallel(words):
+    """True if the arguments request parallel jobs."""
+    for word, following in zip(words, [*words[1:], ""]):
+        match = re.fullmatch(r"(?:-[^-CfIoWEjlO]*j|--jobs(?:=|$))(\d*)", word)
+        if match and (match[1] or following if following.isdigit() else match[1]) != "1":
+            return True
+    return False
+
+
+def log_root():
+    state = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(state):
+        state = os.path.expanduser("~/.local/state")
+    return os.path.join(state, "pmake")
+
+
+def log_runs(root):
+    """Names of the run directories, oldest first."""
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return []
+    return sorted(n for n in names if re.fullmatch(r"\d{8}-\d{6}-\d{6}-\d+", n))
+
+
+def lastlog():
+    """Open the failed target's log of the latest run, else its full output."""
+    root = log_root()
+    runs = log_runs(root)
+    if not runs:
+        sys.exit(f"pmake: no logs in {root}")
+    path = os.path.join(root, runs[-1], "_failed.log")
+    if not os.path.exists(path):
+        path = os.path.join(root, runs[-1], "_output.log")
+    editor = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "")
+    if not editor:
+        sys.exit(f"pmake: set VISUAL or EDITOR to open {path}")
+    try:
+        os.execvp(editor[0], [*editor, *at_last_line(editor[0], path)])
+    except OSError as error:
+        sys.exit(f"pmake: cannot run {editor[0]}: {error.strerror}")
+
+
+def at_last_line(editor, path):
+    """Editor arguments that open path with the cursor on its last line."""
+    with open(path, "rb") as file:
+        last = max(1, sum(1 for _ in file))
+    name = os.path.basename(editor)
+    if name in ("code", "code-insiders", "codium"):
+        return ["--goto", f"{path}:{last}"]
+    if name in ("hx", "helix", "subl", "zed"):
+        return [f"{path}:{last}"]
+    return [f"+{last}", path]  # vi, vim, nvim, nano, emacs, micro, ...
+
+
+class Logs:
+    """A directory per invocation: all output in one file, plus one per target."""
+
+    def __init__(self):
+        root = log_root()
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        now = time.time()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+        self.directory = os.path.join(root, f"{stamp}-{int(now % 1 * 1e6):06d}-{os.getpid()}")
+        os.mkdir(self.directory, 0o700)
+        for old in log_runs(root)[:-KEPT_RUNS]:
+            shutil.rmtree(os.path.join(root, old), ignore_errors=True)
+        self.output = os.path.join(self.directory, "_output.log")
+        self.write("")
+
+    def target_file(self, target):
+        return target.replace("%", "%25").replace("/", "%2F")[:200] + ".log"
+
+    def mark_failed(self, target):
+        """Link _failed.log to the first target that failed."""
+        try:
+            os.symlink(self.target_file(target), os.path.join(self.directory, "_failed.log"))
+        except OSError:
+            pass
+
+    def write(self, text, target=None):
+        path = self.output
+        if target is not None:
+            path = os.path.join(self.directory, self.target_file(target))
+        try:
+            with open(path, "a", encoding="utf-8") as file:
+                file.write(text)
+        except OSError:  # logging must never break the build
+            pass
+
+
+def plan(make, args, env):
+    """Dry run to list the targets that will be remade."""
+    result = subprocess.run(
+        [make, *args, "-n", "--debug=b"], env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+    )
+    events = (parse(line) for line in result.stdout.splitlines())
+    return [name for _, event, name in events if event == "start"]
+
+
+def run(make, args, env, view):
+    master, slave = pty.openpty()
+    size = shutil.get_terminal_size()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", size.lines, size.columns, 0, 0))
+    process = subprocess.Popen([make, *args, "--debug=b,j"], env=env, stdout=slave, stderr=slave)
+    os.close(slave)
+    # Ctrl-C reaches make through the foreground process group; stay alive to report it.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.signal(signal.SIGTERM, lambda *_: process.terminate())
+
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    last_draw = 0.0
+    while True:
+        exited = process.poll() is not None
+        if select.select([master], [], [], 0.1)[0]:
+            try:
+                data = os.read(master, 65536)
+            except OSError:  # EIO: every writer has closed the pty
+                break
+            if not data:
+                break
+            *lines, view.partial = (view.partial + decoder.decode(data)).split("\n")
+            for line in lines:
+                view.feed(line)
+        elif exited:  # a background job may still hold the pty open
+            break
+        if time.monotonic() - last_draw >= 0.1:
+            view.draw()
+            last_draw = time.monotonic()
+    os.close(master)
+    if view.partial:
+        view.feed(view.partial)
+        view.partial = ""
+    return process.wait()
+
+
+def main():
+    make = os.environ.get("PMAKE_MAKE", "make")
+    args = sys.argv[1:]
+    if args == ["lastlog"]:  # "pmake -- lastlog" still builds a target of that name
+        lastlog()
+    if (not sys.stdout.isatty() or os.environ.get("TERM") == "dumb"
+            or "MAKELEVEL" in os.environ or passthrough(args)):
+        os.execvp(make, [make, *args])
+
+    # The debug messages we parse must not be translated.
+    env = dict(os.environ, LANGUAGE="en")
+    logs = Logs()
+    print(f"{DIM}pmake logs: {logs.directory}{RESET}")
+    sys.stdout.write(f"{DIM}pmake: planning…{RESET}")
+    sys.stdout.flush()
+    shared = parallel(args) or parallel(env.get("MAKEFLAGS", "").split())
+    view = View(plan(make, args, env), logs, shared)
+
+    sys.stdout.write("\x1b[?25l")
+    try:
+        status = run(make, args, env, view)
+    finally:
+        view.draw(final=True)
+        sys.stdout.write("\x1b[?25h")
+        sys.stdout.flush()
+
+    elapsed = time.monotonic() - view.started
+    if status:
+        # The window is gone now, so repeat the end of the output to show the error.
+        for line in list(view.output):
+            print(line + RESET)
+        print(f"{RED}✘ make failed{RESET} after {elapsed:.1f}s · full log: {logs.output}")
+    else:
+        summary = f"{GREEN}✔{RESET} {view.done} targets in {elapsed:.1f}s"
+        if not view.done:
+            # Nothing was remade: show make's own explanation.
+            for line in view.output:
+                print(line + RESET)
+        if view.warnings:
+            summary += f" · {YELLOW}warnings{RESET}, see {logs.output}"
+        print(summary)
+    print(f"{DIM}hint: 'pmake lastlog' opens the log{RESET}")
+    sys.exit(128 - status if status < 0 else status)
+
+
+if __name__ == "__main__":
+    main()

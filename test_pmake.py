@@ -1,0 +1,90 @@
+import os
+import pty
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+PMAKE = Path(__file__).resolve().parent / "pmake"
+
+
+def pmake(makefile, *args, state=None):
+    """Run pmake on a terminal; return (exit status, screen output)."""
+    with tempfile.TemporaryDirectory() as directory:
+        Path(directory, "Makefile").write_text(makefile)
+        master, slave = pty.openpty()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MAKE")}
+        env.update(TERM="xterm", XDG_STATE_HOME=str(state or directory))
+        process = subprocess.Popen([PMAKE, *args], cwd=directory, env=env, stdout=slave, stderr=slave)
+        os.close(slave)
+        output = b""
+        try:
+            while chunk := os.read(master, 4096):
+                output += chunk
+        except OSError:
+            pass
+        os.close(master)
+        return process.wait(), output.decode()
+
+
+class PmakeTest(unittest.TestCase):
+    def test_tracks_targets_including_recursive_and_unterminated_output(self):
+        # c shares its name with a sub-make target to check nested same-named targets.
+        makefile = ("all: a b\na:\n\t@printf nonewline\n\t@sleep .3\nb:\n\t+@$(MAKE) c\n"
+                    "c:\n\t-@false\n")
+        for jobs in ("-j1", "-j4"):
+            with self.subTest(jobs):
+                status, out = pmake(makefile, jobs)
+                self.assertEqual(status, 0, out)
+                for name in ("a", "b", "c", "all"):
+                    self.assertEqual(out.count(f"✔\x1b[0m {name} "), 1, out)
+                self.assertIn("nonewline", out)
+                self.assertIn("4 targets", out)
+                for noise in ("Must remake", "child", "job token"):
+                    self.assertNotIn(noise, out)
+
+    def test_failure_keeps_status_and_error(self):
+        status, out = pmake("all: ok bad\nok:\n\t@true\nbad:\n\t@echo boom; exit 1\n")
+        self.assertEqual(status, 2)
+        self.assertIn("✘\x1b[0m bad ", out)
+        final = out[out.rindex("\x1b[J"):]
+        self.assertIn("boom", final)
+        self.assertIn("make failed", final)
+
+
+    def test_logs_per_target_and_keeps_five_runs(self):
+        makefile = "all: a sub/b\na:\n\t@echo from-a\nsub/b:\n\t@echo from-b\n"
+        with tempfile.TemporaryDirectory() as state:
+            for _ in range(6):
+                status, out = pmake(makefile, state=state)
+            runs = sorted(Path(state, "pmake").iterdir())
+            self.assertEqual(len(runs), 5)
+            self.assertIn(f"pmake logs: {runs[-1]}", out.splitlines()[0])
+            logs = {p.name: p.read_text() for p in runs[-1].iterdir()}
+            self.assertEqual(logs, {
+                "_output.log": "from-a\nfrom-b\n", "a.log": "from-a\n",
+                "sub%2Fb.log": "from-b\n", "all.log": ""})
+
+            pmake(makefile, "-j4", state=state)
+            newest = max(Path(state, "pmake").iterdir())
+            self.assertEqual([p.name for p in newest.iterdir()], ["_output.log"])
+
+
+    def test_lastlog_opens_failed_target_else_full_output(self):
+        with tempfile.TemporaryDirectory() as state:
+            # Stand-in editor: show the line argument, then the file.
+            editor = """sh -c 'echo "$0"; cat "$1"'"""
+            env = dict(os.environ, XDG_STATE_HOME=state, VISUAL=editor, EDITOR="false")
+
+            def lastlog():
+                return subprocess.check_output([PMAKE, "lastlog"], env=env, text=True)
+
+            pmake("all: ok bad\nok:\n\t@echo fine\nbad:\n\t@echo boom; exit 1\n", state=state)
+            self.assertTrue(lastlog().startswith("+2\nboom\n"))
+            self.assertNotIn("fine", lastlog())
+            pmake("all:\n\t@echo fine\n", state=state)
+            self.assertEqual(lastlog(), "+1\nfine\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
