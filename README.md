@@ -4,9 +4,11 @@ Compact terminal output for GNU make.
 
 ![pmake running a build, shown at 2x speed](docs/demo.gif)
 
-- Top: finished targets, kept in scrollback.
+- Top: finished targets (`✔` / `✘` with duration), kept in scrollback.
 - Middle: output of the currently running target (serial builds only).
-- Bottom: pending targets.
+- Bottom: running targets (`⚙️`, one per line) and pending targets.
+
+Parallel builds (`-j` / `--jobs`) hide live recipe output; `-j1` keeps the serial view.
 
 ## Install
 
@@ -20,6 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/simchri/prettymake/master/install.s
 ```
 
 This clones to `~/.local/share/prettymake` and links `~/.local/bin/pmake`.
+Run it again to update.
 
 Then use `pmake` wherever you would run `make`.
 
@@ -29,13 +32,15 @@ Then use `pmake` wherever you would run `make`.
 curl -fsSL https://raw.githubusercontent.com/simchri/prettymake/master/uninstall.sh | sh
 ```
 
-This removes the link, the clone and pmake's logs.
+This removes the link, the clone and pmake's logs. A clone with tracked local changes
+or a link not created by the installer is kept.
 
 Prefer to do it by hand? See [manual installation](INSTALL.md).
 
 ## Notes
 
-- Plain `make` is used when output is not a terminal, and with `-n -p -q -v -h -d --debug --trace`.
+- Plain `make` is used when output is not a terminal, with `TERM=dumb`, inside another
+  make invocation, and with `-n -p -q -v -h -d --debug --trace`.
 - The pending list comes from a dry run (`make -n`) first. As with any `make -n`,
   recipe lines starting with `+` still execute. `$(MAKE)` calls are neutralized during
   planning, and nested targets are discovered as the real build starts them. `$(shell …)`
@@ -43,6 +48,8 @@ Prefer to do it by hand? See [manual installation](INSTALL.md).
 - Targets are detected through `--debug=b,j`, which sub-makes inherit. A recipe that captures
   the output of `make` (`x=$$($(MAKE) print-x)`) will also capture debug messages.
 - On failure, or if warnings appeared, the path of the full log is repeated at the end.
+- Ctrl-C and SIGTERM are forwarded to the build process group, including active recipes.
+- Interactive recipes are not fully supported, especially with hidden parallel output.
 - `PMAKE_MAKE` selects another make binary.
 
 ## Logs
