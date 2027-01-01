@@ -30,9 +30,10 @@ DEBUG_RE = re.compile(
     r"(?P<start>Must remake target '(?P<s>.*)'\.)|"
     r"(?P<done>Successfully remade target file '(?P<d>.*)'\.)|"
     r"(?P<fail>Failed to remake target file '(?P<f>.*)'\.)|"
-    r"(?P<put>Putting child (?P<pc>0x\w+) \((?P<p>.*)\) PID \d+ (?:\(remote\) )?on the chain\.)|"
-    r"(?P<reaped>Removing child (?P<r>0x\w+) PID \d+ (?:\(remote\) )?from chain\.)|"
-    r"(?:Live child|Reaping (?:winning|losing) child) 0x\w+ .*PID \d+ *(?:\(remote\))?|"
+    r"(?P<put>Putting child 0x\w+ \((?P<p>.*)\) PID (?P<ppid>\d+) (?:\(remote\) )?on the chain\.)|"
+    r"(?P<reaped>Removing child 0x\w+ PID (?P<rpid>\d+) (?:\(remote\) )?from chain\.)|"
+    r"(?P<live>Live child 0x\w+ \((?P<l>.*)\) PID (?P<lpid>\d+) *(?:\(remote\))?)|"
+    r"(?P<reap>Reaping (?:winning|losing) child 0x\w+ .*PID (?P<pid>\d+) *(?:\(remote\))?)|"
     r"(?P<token>Need a job token; .*)|"
     r"(?:Obtained token for child|Released token for child|Got a SIGCHLD;) .*|"
     r"Reading makefiles\.\.\.|Updating makefiles\.\.\.\.|Updating goal targets\.\.\.\.|"
@@ -65,12 +66,18 @@ def parse(line):
         return (line, "fail", error["t"]) if error else (line, None, None)
     text = line[: match.start()] or None
     if match["put"]:
-        return text, "put", (match["pc"], match["p"])
+        return text, "put", (match["ppid"], match["p"])
+    if match["live"]:
+        return text, "live", (match["lpid"], match["l"])
+    if match["reap"]:
+        return text, "reap", match["pid"]
     if match["token"]:
         return text, "token", None
-    for event, group in (("start", "s"), ("done", "d"), ("fail", "f"), ("reaped", "r")):
+    for event, group in (("start", "s"), ("done", "d"), ("fail", "f")):
         if match[event]:
             return text, event, match[group]
+    if match["reaped"]:
+        return text, "reaped", match["rpid"]
     return text, None, None
 
 
@@ -124,7 +131,8 @@ class View:
         self.pending = collections.Counter(planned)
         self.order = list(dict.fromkeys(planned))
         self.running = {}  # name -> start times
-        self.jobs = {}  # make's child id -> name
+        self.jobs = {}  # GNU make child PID -> name; PIDs are process-global
+        self.reaping = {}  # PID -> name, until make confirms final target completion
         self.reaped = None
         self.output = collections.deque(maxlen=OUTPUT_LINES)
         self.partial = ""
@@ -147,8 +155,16 @@ class View:
         if text is not None:
             self.output.append(text)
             self.warnings |= "warning" in text.lower()
-        if event == "put":
+        if event == "reap":
+            if name in self.jobs:
+                self.reaping[name] = self.jobs[name]
+            return
+        if event in ("put", "live"):
             child, target = name
+            for pid, pending_target in list(self.reaping.items()):
+                if pending_target == target:
+                    self.jobs.pop(pid, None)
+                    del self.reaping[pid]
             self.jobs[child] = target
             if self.running.get(target):  # time from launch, not from waiting for a job slot
                 self.running[target][-1] = time.monotonic()
@@ -156,7 +172,9 @@ class View:
         # A serial make reports a reaped job's target again right afterwards.
         reaped, self.reaped = self.reaped, None
         if event == "reaped":
-            event, name = "done", self.jobs.pop(name, None)
+            pid = name
+            event, name = "done", self.jobs.pop(pid, None)
+            self.reaping.pop(pid, None)
             self.reaped = name
         elif name is not None and name == reaped:
             return

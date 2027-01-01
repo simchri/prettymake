@@ -1,5 +1,6 @@
 import os
 import pty
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -28,6 +29,30 @@ def pmake(makefile, *args, state=None):
 
 
 class PmakeTest(unittest.TestCase):
+    def test_recursive_makes_can_reuse_child_addresses(self):
+        pmake_module = runpy.run_path(PMAKE)
+        view_type = pmake_module["View"]
+
+        class Logs:
+            def write(self, *args):
+                pass
+
+            def mark_failed(self, *args):
+                pass
+
+        view = view_type(["outer", "inner"], Logs(), shared=True)
+        view.feed("Must remake target 'outer'.")
+        view.feed("Putting child 0x1234 (outer) PID 100 on the chain.")
+        view.feed("Reaping winning child 0x1234 PID 100")
+        view.feed("Live child 0x1234 (outer) PID 102")
+        view.feed("Must remake target 'inner'.")
+        view.feed("Putting child 0x1234 (inner) PID 101 on the chain.")
+        view.feed("Removing child 0x1234 PID 101 from chain.")
+        view.feed("Removing child 0x1234 PID 102 from chain.")
+
+        self.assertEqual((view.done, view.failed), (2, 0))
+        self.assertEqual(view.jobs, {})
+
     def test_tracks_targets_including_recursive_and_unterminated_output(self):
         # c shares its name with a sub-make target to check nested same-named targets.
         makefile = ("all: a b\na:\n\t@printf nonewline\n\t@sleep .3\nb:\n\t+@$(MAKE) c\n"
