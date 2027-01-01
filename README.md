@@ -20,7 +20,8 @@ curl -fsSL https://raw.githubusercontent.com/simchri/prettymake/master/install.s
 ```
 
 This clones to `~/.local/share/prettymake` and links `~/.local/bin/pmake`.
-Run it again to update. Then use `pmake` wherever you would run `make`.
+
+Then use `pmake` wherever you would run `make`.
 
 ## Uninstall
 
